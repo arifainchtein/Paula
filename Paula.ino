@@ -83,7 +83,9 @@ bool inPulse=false;
 //      Ok-GetCommandCode. PaulaDeployer sends it with each field packet to the Teleonome.
 // 18 = 2026-11-27: FindSoil#from#to - PaulaDeployer's "Find Probe" (the probe on Ari's bench was on 10, not 2).
 //      GetTime also prints utcTime= (rtcUtcEpoch), read by PaulaDeployer's Soil Test clock line.
-const int firmwareVersion = 18;
+// 19 = 2026-12-02: ReadSoil#addr#settle - reads once a second until pH and moisture settle (up to 90 s), one
+//      more yellow LED each second, all green when settled (all red: gave up). PaulaDeployer's Read Soil uses it.
+const int firmwareVersion = 19;
 #define FIRMWARE_BUILD_TIME __DATE__ " " __TIME__
 
 static volatile int flowMeterPulseCount;
@@ -702,31 +704,108 @@ static int soilTransaction(uint8_t addr, uint16_t *regs, bool &echo, uint8_t &ex
 // with result= saying why (noReply / garbled / exception<code> / implausible), so the page can show it.
 // echoes=0 with noReply: TX / DE / RX wiring or the board's power. Echo on every try but no reply: the A/B
 // side (swapped, probe power, wrong address or baud).
-void readSoil(uint8_t addr) {
+// ReadSoil#addr#settle (v19, 2026-12-02): waits for the reading to settle in a new spot (pH is slow, 30-60 s)
+// instead of one read. It reads once a second and lights one more LED each time - yellow for a good read, red
+// for a failed one; after 15 the row starts over - until the last SOIL_SETTLE_WINDOW good reads agree (pH within
+// SOIL_SETTLE_PH_SPREAD, moisture within SOIL_SETTLE_MOIST_SPREAD): then all 15 go green for SOIL_RESULT_SHOW_MS.
+// All red: gave up (SOIL_SETTLE_MAX_SECONDS without settling, or SOIL_SETTLE_MAX_FAILS failed reads in a row).
+// Prints "soilSettle n=.. ok=.. ph=.. moist=.. phSpread=.. moistSpread=.." each second, then the usual line
+// (the last read) with " settled=1|0 settleSeconds=.. readings=.." added, then Ok-ReadSoil. Blocking, like the
+// flow calibration: I2C (OLED) and loop() pause until it answers, and LoRa packets heard meanwhile are missed.
+// The probe's own 5-minute power-up warm-up is separate - once per power-up, not per spot.
+#define SOIL_SETTLE_MAX_SECONDS 90
+#define SOIL_SETTLE_WINDOW 5
+#define SOIL_SETTLE_PH_SPREAD 0.1
+#define SOIL_SETTLE_MOIST_SPREAD 1.0
+#define SOIL_SETTLE_MAX_FAILS 5
+#define SOIL_RESULT_SHOW_MS 5000
+void readSoil(uint8_t addr, bool settle) {
   startSoil();
   int driver = -1;
   for (uint8_t i = 0; i < MODBUS_SENSOR_DRIVER_COUNT; i++) {
     if (strcmp(MODBUS_SENSOR_DRIVERS[i].id, "soil7") == 0) driver = i;
   }
+  int phIdx = -1, moistIdx = -1;
+  if (driver >= 0) {
+    for (uint8_t i = 0; i < MODBUS_SENSOR_DRIVERS[driver].valueCount; i++) {
+      if (strcmp(MODBUS_SENSOR_DRIVERS[driver].values[i].id, "ph") == 0) phIdx = i;
+      if (strcmp(MODBUS_SENSOR_DRIVERS[driver].values[i].id, "moist") == 0) moistIdx = i;
+    }
+  }
 
   Wire.end();
   pinMode(SOIL_DE_PIN, OUTPUT);
   digitalWrite(SOIL_DE_PIN, LOW);
+  if (settle) {
+    FastLED.setBrightness(255);  // outdoors, as the flow calibration
+    for (int i = 0; i < NUM_LEDS; i++) leds[i] = CRGB(0, 0, 0);
+    FastLED.show();
+  }
   uint16_t regs[8] = { 0 };
+  float values[MSB_MAX_VALUES];
   int result = 1, tries = 0;
-  bool echo = false;
+  bool echo = false, plausible = false, settled = false;
   uint8_t exceptionCode = 0;
-  while (tries < SOIL_TRIES) {
-    tries++;
-    result = soilTransaction(addr, regs, echo, exceptionCode);
-    if (result == 0) break;
-    delay(60);  // gap between requests, as ModbusSensorBus
+  float phHist[SOIL_SETTLE_WINDOW], moistHist[SOIL_SETTLE_WINDOW];
+  int readings = 0, goodReads = 0, failsInRow = 0;
+  unsigned long start = millis();
+  while (true) {
+    unsigned long tickStart = millis();
+    tries = 0;
+    while (tries < SOIL_TRIES) {
+      tries++;
+      result = soilTransaction(addr, regs, echo, exceptionCode);
+      if (result == 0) break;
+      delay(60);  // gap between requests, as ModbusSensorBus
+    }
+    plausible = result == 0 && driver >= 0 && MODBUS_SENSOR_DRIVERS[driver].decode(regs, values);
+    if (plausible) soilOkCount++;
+    if (!settle) break;
+
+    int led = readings % NUM_LEDS;
+    if (led == 0) {
+      for (int i = 0; i < NUM_LEDS; i++) leds[i] = CRGB(0, 0, 0);
+    }
+    leds[led] = plausible ? CRGB(255, 160, 0) : CRGB(255, 0, 0);
+    FastLED.show();
+    readings++;
+
+    String progress = "soilSettle n=" + String(readings) + " ok=" + String(plausible ? 1 : 0);
+    if (plausible && phIdx >= 0 && moistIdx >= 0) {
+      failsInRow = 0;
+      phHist[goodReads % SOIL_SETTLE_WINDOW] = values[phIdx];
+      moistHist[goodReads % SOIL_SETTLE_WINDOW] = values[moistIdx];
+      goodReads++;
+      int k = goodReads < SOIL_SETTLE_WINDOW ? goodReads : SOIL_SETTLE_WINDOW;
+      float phMin = phHist[0], phMax = phHist[0], mMin = moistHist[0], mMax = moistHist[0];
+      for (int i = 1; i < k; i++) {
+        phMin = min(phMin, phHist[i]);
+        phMax = max(phMax, phHist[i]);
+        mMin = min(mMin, moistHist[i]);
+        mMax = max(mMax, moistHist[i]);
+      }
+      progress += " ph=" + String(values[phIdx], 1) + " moist=" + String(values[moistIdx], 1)
+                  + " phSpread=" + String(phMax - phMin, 2) + " moistSpread=" + String(mMax - mMin, 1);
+      // + 0.001: pH comes in 0.1 steps, so one step of jitter is a spread of 0.1 that may round to 0.1000001
+      settled = goodReads >= SOIL_SETTLE_WINDOW && phMax - phMin <= SOIL_SETTLE_PH_SPREAD + 0.001
+                && mMax - mMin <= SOIL_SETTLE_MOIST_SPREAD + 0.001;
+    } else {
+      failsInRow++;
+    }
+    Serial.println(progress);
+    if (settled || failsInRow >= SOIL_SETTLE_MAX_FAILS || millis() - start >= SOIL_SETTLE_MAX_SECONDS * 1000UL) break;
+    long wait = 1000 - (long)(millis() - tickStart);
+    if (wait > 0) delay(wait);
   }
   Wire.begin();  // SCL back to I2C
 
-  float values[MSB_MAX_VALUES];
-  bool plausible = result == 0 && driver >= 0 && MODBUS_SENSOR_DRIVERS[driver].decode(regs, values);
-  if (plausible) soilOkCount++;
+  if (settle) {
+    // all green: settled; all red: gave up. Held by loop()'s command-flash timer, then the status glyphs return.
+    for (int i = 0; i < NUM_LEDS; i++) leds[i] = settled ? CRGB(0, 255, 0) : CRGB(255, 0, 0);
+    FastLED.show();
+    commandFlashUntil = millis() + SOIL_RESULT_SHOW_MS;
+  }
+
   String line = "soilOk=" + String(plausible ? 1 : 0) + " addr=" + String(addr);
   if (plausible) {
     const ModbusSensorDriver &d = MODBUS_SENSOR_DRIVERS[driver];
@@ -739,6 +818,7 @@ void readSoil(uint8_t addr) {
   line += " result=" + String(result == 0 ? (plausible ? "ok" : "implausible") : result == 1 ? "noReply" : result == 2 ? "garbled" : ("exception" + String(exceptionCode)).c_str());
   line += " tries=" + String(tries) + " echo=" + String(echo ? 1 : 0) + " sent=" + String(soilSent) + " echoes=" + String(soilEchoes)
           + " bad=" + String(soilBad) + " noReply=" + String(soilNoReply) + " good=" + String(soilOkCount);
+  if (settle) line += " settled=" + String(settled ? 1 : 0) + " settleSeconds=" + String((millis() - start) / 1000) + " readings=" + String(readings);
   Serial.println(line);
   Serial.println("Ok-ReadSoil");
   Serial.flush();
@@ -2353,7 +2433,8 @@ void loop() {
         "GetCommandCode / VerifyUserCode / GetSecret / SetSecret",
         "SetStatusText / GetSwitchState / SetTestMode",
         "GetUltrasonicReading / ReadClipsal / ReadClipsal2US / StopClipsal / ReadVoltageMonitor",
-        "ReadSoil[#addr] / StopSoil   RS485 7-in-1 soil probe (TX 18, RX 33, DE = SCL)",
+        "ReadSoil[#addr[#settle]]     RS485 7-in-1 soil probe (TX 18, RX 33, DE = SCL); settle: until pH steady",
+        "StopSoil                    pins 18/33 back to the flow sensors",
         "FindSoil#from#to            which RS485 addresses answer (at most 48 at a time)",
         "TestI2CTemperatureSensor / TestTankPressureSensor1 / TestTankPressureSensor2",
         "CalibrateFlowSensor1Start / CalibrateFlowSensor1Stop#<ml> (and 2)",
@@ -2645,7 +2726,7 @@ void loop() {
         Serial.println("Failure-ReadSoil-address must be 1-247");
         Serial.flush();
       } else {
-        readSoil((uint8_t)addr);
+        readSoil((uint8_t)addr, generalFunctions.getValue(command, '#', 2) == "settle");
       }
     } else if (command.startsWith("FindSoil")) {
       int from = generalFunctions.getValue(command, '#', 1).toInt();

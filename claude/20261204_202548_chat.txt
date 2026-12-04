@@ -1,0 +1,2408 @@
+
+--- USER ---
+
+
+<pasted_content id="e430">
+Resume prompt — Paula / Annabelle Field Records — 2026-12-03
+
+Context:
+You are continuing work on the Field Records (plant patient record) for the Digital Stables farm. Working directory /home/ari/Data/DigitalStables/Projects/Paula. Read the memory files first: plant-care-inputs-design.md, plant-patient-record.md, devices-is-replica.md (they load automatically).
+Code: framework /home/ari/Data/Teleonome/framework (package microcontroller.fieldpacketreceiver: FieldSubjects, FieldRecordActions, FieldRecordPages, FieldInputs, InputIdentifier, FieldRecordAnalyzer; package digitalstablespublisher: FieldRecordsSync, HomeTabsSync, WaterNetworksSync, DigitalStablesPublisherWriter).
+Home page: /home/ari/Data/Teleonome/teleonomewebapp/src/main/webapp/HomePagePillsTeleonomeHost.js and index.html. Shared UI: /home/ari/Data/DigitalStables/deviceviews (deviceviews-tabs.js, deviceviews-charts.js).
+Devices: /home/ari/Data/DigitalStables/DevicesDigitalStables (war, farm.js, farm-fieldrecords.js, sql/) and /home/ari/Data/DigitalStables/devicesheart (MQTT broker).
+Annabelle (Pi): ssh -o BatchMode=yes pi@annabelle-teleonome.local. The Field Records pages are served on port 8095 (/fieldrecords/). Actions are POSTed to /fieldaction with the X-Totp-Code header, then applied in the next Async Cycle by FieldRecordActions.apply. Data lives on disk under FieldPackets (plants/<id>/record.json).
+devices.digitalstables.com: SSH is refused. Check it with curl on its public URLs.
+Anthropic API key: lives on Annabelle (path in FieldPackets/analysis.properties). Never print it.
+
+Rules:
+Never build, commit, push or deploy any Teleonome or DigitalStables repo. Ari does all of that. Read-only checks and standalone javac into the scratchpad are fine.
+Ari prefers design talked through in plain text, not question dialogs.
+No sudo on Annabelle.
+devices.digitalstables.com is only a replica of Annabelle. Everything is made on Annabelle and synced to devices.
+
+Done 2026-12-03 (built and tested in scratch; may not all be deployed, so check):
+Inputs: bag photo, then Claude identifies it with web search (max 5 searches, 4 fetches).
+Irrigate/Fertilize badges and popups, care entries, plant Size (actions addCare, deleteCare, setSize).
+Arrivals pill only shows when there are arrivals, as "Arrivals (n)". Uses the "Arrivals" count in subjects.json.
+Blue buttons (#3977b5) "+ New tab", "+ Water network" and "+ Area" are grouped at the right. Analysis is now a cog at the far right (builtIn settings:true).
+Delete a plant or bed (action deleteSubject). The record is moved to FieldPackets/plants-deleted/, not erased.
+Chart y-axis numbers are no longer cut off (dvFitChart in deviceviews-charts.js).
+The farm page has no "+ New tab" any more. Its old Greenhouse tab was deleted from the devices database.
+HomeTabsSync: Annabelle's Home page tabs go on MQTT topic devices/<login>/hometabs, devicesheart stores them in table customer_teleonome_tab, and the farm page shows them read-only.
+
+Deploy order (Ari):
+1. On the devices machine: sudo -u postgres psql -d digitalstables < sql/2026-12-03_03_customer_teleonome_tabs.sql
+2. devicesheart, then restart it.
+3. deviceviews: mvn install.
+4. teleonomewebapp, built from the local folder. HomePagePillsTeleonomeHost.js and index.html are NOT committed; an earlier war built elsewhere missed them.
+5. DevicesDigitalStables war.
+6. framework, then TeleonomeHypothalamus, then restart on Annabelle.
+After deploying: remake the Greenhouse tab on Annabelle and delete "bough soil".
+
+Next steps:
+1. TOMORROW, main task, batch care entry. Ari irrigated and fertilized about 20 trees today. Each Irrigate or Fertilize click is one action that waits for its own Async Cycle, so 20 trees mean 40 clicks and 40 cycles. That is unworkable.
+Wanted: enter many irrigations and fertilizations, then send them all with one click and one 6-digit code, applied together in one Async Cycle.
+Possible design: on the area page, a grid of trees (litres prefilled from the recommendation, fertilizer rows, one time for all), or entries queued in the browser. A new action (for example addCareBatch) carries the list. FieldSubjects validates all entries first, then writes them in one go under RECORD_LOCK. Talk the design through with Ari first.
+2. Phase 3: Claude's analysis writes "Recommendation" {Irrigate Litres, Fertilize, Why}, using plant size and care history (FieldRecordAnalyzer prompt). Care entries also go into the analysis.
+3. Path from the farm page to Annabelle over MQTT topic devices/<login>/command, so the badges work from devices.
+4. Older ideas: an "Analyse again" button; flash Paula v19.
+</pasted_content id="e430">
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Reading the action pipeline; one quick check on whether yesterday's Phase 2 is live on Annabelle, then I'll lay out the design.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+I checked how actions flow. It's a bit better than the resume note said, and that changes the design.
+
+**What happens today**
+- Actions don't each wait for their own Async Cycle. Each cycle applies everything waiting in the inbox (`FieldPacketReceiverWriter.checkCodes`), and it asks the ESP32 about a given code only once per cycle. A code stays good for 15 minutes.
+- The slow part is the screen. Every tree needs its own popup, the code, a send, and a wait until the popup closes.
+- There's also a hard limit: the inbox refuses anything past 20 waiting items (`MAX_WAITING = 20`). So 40 clicks would hit it halfway through.
+
+I couldn't confirm whether yesterday's Phase 2 is live on Annabelle: `ssh` as pi gets "Permission denied" on `FieldPackets/`, and the index page only matched "Irrigate" once.
+
+**What I propose**
+
+1. **A "Care round" page for each area.** It's a button next to the area title that opens `/fieldrecords/area/<name>/care`. It has:
+   - One time field at the top for the whole round (defaults to now).
+   - One table row per tree: a tick box, the tree name and size, Litres (filled in from Claude's recommendation if there is one, otherwise empty), and a Fertilize cell.
+   - "Same fertilizer for all ticked": choose the inputs and amounts once (several rows, such as citrus feed and Epsom salt) and fill them into every ticked tree. You can then change any single tree.
+   - A note per tree, hidden behind a small "note" link, plus one note for the whole round.
+   - At the bottom, a summary ("14 irrigated, 9 fertilized, 412 L"), the code box and one Send button.
+
+2. **A new action, `addCareBatch`**, holding `{"Time", "Note", "Entries": [{"Record Id", "Kind", "Litres" | "Inputs", "Note"}]}`. One POST, one code, one inbox item, so the limit of 20 doesn't matter. It's capped at around 200 entries.
+
+3. **All or nothing on Annabelle.** `FieldSubjects.addCareBatch` checks every entry first (records exist, inputs exist, amounts make sense) by reusing the checks inside `addCare`. Then, under `RECORD_LOCK`, it writes each record once. If any entry is bad, nothing is written and the page names the tree, for example "Lemon 3: how many litres?". All entries in the round share a "Round Id", so later you could delete a whole round that went in wrong. Deleting single entries still works as it does now.
+
+4. **The result** comes back as "20 trees: 18 irrigated (412 L), 9 fertilized". The page then shows the area with the new care entries.
+
+**Things to decide**
+- **Irrigate and fertilize in one round or two?** I suggest one grid with both columns, because you usually do them on the same walk. A tree can have litres only, fertilizer only, or both, and that becomes two care entries.
+- **Should ticking a tree also tick "fertilize"?** I'd keep them separate: you tick litres, and the fertilizer cell stays empty unless you use "apply to all" or fill it in.
+- **Phone or desktop?** If you'll do this on the phone, out among the trees, the table becomes one card per tree with large tap targets. Tell me which.
+- **Rounds that span areas?** For now I'd limit a round to one area. Twenty trees spread over the Orangerie and the Potager would be two rounds, with two codes.
+- **Yesterday's 20 trees:** once this is deployed, you can enter them as one round with yesterday's time.
+
+I'll go ahead and write it all in framework only (no build): `FieldSubjects.addCareBatch`, the action and the page. Then I'll test it with javac in the scratchpad, like Phase 2. Do you want changes before I start, especially on the phone layout?
+
+--- USER ---
+when i am in the orchard i have paula with its own ssid and the phone is connectedto it, so yes phone, one round per area, build  it and we can revew te work
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The plan is settled. Reading the PaulaDeployer pieces I'll copy from (visit storage, how handlers are dispatched, the Soil screen).
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Writing the Annabelle side now: the shared validate-then-write-all code in FieldSubjects, then the CareRound packet processor.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Now the FieldSubjects change: I'll split `addCare` into a validating builder plus a writer, then add `addCareRound` on top.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Now `subjects.json`. Paula needs each tree's size, Claude's recommended litres, when it was last watered or fed, and the list of fertilizers.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Annabelle side is written. Compiling the changed framework classes into the scratchpad against the existing `target/classes`:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Compiles cleanly. Now a scratch test: a fake FieldPackets folder, a real CareRound zip, through `FieldPacket.check` and the processor.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Now the Paula side (PaulaDeployer): a storage class, the packet builder, a handler, and a phone page at `/careround/`. Starting with storage.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Now the packet builder in `FieldPacketSender`:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+I'll also let Annabelle keep the round's summary, so Paula can show "Applied: 12 plants, 240 L" instead of just "Ingested".
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Now the PaulaDeployer handler, `formName=CareRound`:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Now the phone page. It's one static page at `webapp/careround/index.html`, which keeps the 2,000-line `app.js` out of it.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Two fixes: going back on the area-change prompt must put the old area back, and the main screen needs a button that opens the page.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Compiling the PaulaDeployer classes into the scratchpad:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Testing the whole path: a round in Paula's format, packed by PaulaDeployer's `buildCareRoundPacket`, then opened, checked and applied by the framework code.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+End-to-end works. Now a syntax check of the page script, and a headless phone-size render with a mocked Pi if a browser is available:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The memory note didn't get written: `pkill` also killed the shell running it. Writing it again:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The Care Round is written and tested in the scratchpad. Nothing is built, committed or deployed.
+
+**Why it's on Paula and not on Annabelle's pages:** in the orchard your phone is on Paula's own SSID, so it can't reach Annabelle's pages. Soil visits already go phone → Paula's Pi → Annabelle as one packet signed with Paula's code, so the Care Round does the same. You never type the 6-digit code, and the whole round is one send applied in one Async Cycle.
+
+**How it works on the phone** (Care Round button on PaulaDeployer's main screen, or `/careround/`):
+- **Top:** choose the area (one area per round), set when it happened, and add a note for the whole round if you want.
+- **For all trees:**
+  - Type litres once, then fill them into every tree that has none yet, or use Claude's litres for each tree.
+  - Choose fertilizer rows once (for example citrus feed plus Epsom salt), then press "Feed every tree" or "Feed Claude's picks".
+- **One card per tree:**
+  - It shows the size, Claude's advice, and when the tree was last watered and fed.
+  - It has a large litres box, a button with Claude's number, a Feed button that opens that tree's fertilizer rows, and a note just for that tree.
+  - A tree with nothing entered is left out of the round.
+- **Bottom bar:** a running total ("6 trees · 120 L · 4 fed") and Save & Send.
+- **Saving your work:** the phone keeps a draft while you walk, so a sleeping phone loses nothing. The round is saved on the Pi before it's sent.
+- **Out of Annabelle's range:** the page uses the last tree list the Pi got from her. The round waits on the Pi and you send it later from the Rounds list.
+- **After sending:** the page checks Annabelle every 20 seconds and shows "Applied: Orangerie, 12 plants: 11 irrigated (240 L), 6 fertilized" or "Refused: Lemon 3: no input …". A refused round can be changed and sent again.
+
+**On Annabelle:**
+- A new `CareRoundPacketProcessor` passes the round to `FieldSubjects.addCareRound`. It checks every entry first; if any is wrong, nothing is written and the refusal names the tree. Each entry is tagged with the round's id.
+- `subjects.json` now also includes each tree's size, Claude's recommendation, its last watering and feed, and the list of fertilizers.
+
+**What the tests covered:** the framework code and PaulaDeployer both compile. I tested a good round, a deleted input, a deleted tree, zero litres and an empty entry, and confirmed nothing is written when a round is refused. A packet built by PaulaDeployer was applied by the framework, end to end. I also ran the page in headless Chrome at phone width with a fake Pi and checked that the fill and feed buttons give the right round.
+
+**Two decisions for you to check:**
+1. **CareRound packets are always accepted** (`FieldPacketSettings.ALWAYS_ACCEPTED`). Otherwise Annabelle's denome setting "Accepted Packet Types" (presumably just `SoilVisit`) would need editing. If you'd rather keep it all in the denome, I'll take that out and you add `CareRound` to the dene.
+2. **Watering and feeding the same tree make two care entries** with the same time. That's the format the Irrigate/Fertilize popups already use.
+
+Something I found on the way: single Irrigate/Fertilize clicks were never one Async Cycle each, because each cycle applies everything waiting. But the inbox refuses anything past 20 items, so 40 clicks really would have failed.
+
+**Files to build and deploy:**
+- **framework:**
+  - new: `CareRoundPacketProcessor`
+  - changed: `FieldSubjects`, `FieldRecordPages`, `FieldPacketSettings`, `FieldPacketStore`, `FieldPacketReceiverWriter`
+- **PaulaDeployer:**
+  - new: `CareRounds`, `CareRoundProcessingHandler`, `webapp/careround/index.html`
+  - changed: `FieldPacketSender`, `index.html` (the new button)
+
+Order: framework → Hypothalamus → restart Annabelle, then the PaulaDeployer war → restart its Tomcat. Once deployed, you can enter yesterday's 20 trees as one round with yesterday's time.
+
+--- USER ---
+<task-notification>
+<task-id>bby43r2at</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The Care Round is still as I left it: written and tested in the scratchpad, not built or deployed. My earlier summary covers it.
+
+Two choices are still yours:
+- **Accepting the new packet type:** keep the code that always accepts it, or take that out and add `CareRound` to the denome's "Accepted Packet Types" yourself.
+- **Watering plus feeding the same tree:** keep it as two care entries with the same time, which is how the popups already record it.
+
+--- USER ---
+wait i just deeployed and restarted the hypothalamus and also rebuilt the paula deployer,. what do i do next
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Annabelle is running the new code. Paula3 shows the new Care Round button, but the page it links to gives a 404. Checking what's deployed on Paula3:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Found the cause. Checking the framework the same way:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The Annabelle side is fully deployed and working. PaulaDeployer is missing one file, so the Care Round button on Paula3 leads to a 404.
+
+**What I checked**
+- The framework commit has all six Care Round files. Annabelle's `subjects.json` now lists the Amgrow citrus food as a fertilizer, which only the new code does.
+- PaulaDeployer's "irrigation" commit has the Java files and the new button, but not the page itself. `src/main/webapp/careround/` is still untracked, so the war you built from git doesn't include it.
+
+**What to do next**
+1. In PaulaDeployer, commit and push the page:
+   ```
+   git add src/main/webapp/careround/index.html
+   git commit -m "Care Round page"
+   git push
+   ```
+2. Rebuild PaulaDeployer on Paula3 as you just did, then restart its Tomcat: `sudo systemctl restart pauladeployer-tomcat`.
+3. Open Paula Deployer on the phone and press **Care Round**. The top line should read "13 plants and beds, 1 fertilizers, from Annabelle".
+4. Enter yesterday's round:
+   - Area: Orangerie. Set "When" to yesterday's time.
+   - Type the litres in "For all trees" and press **Every tree with no litres yet**. Change any tree that got a different amount.
+   - Choose the Amgrow food and an amount, then press **Feed every tree**. Turn Feed off on the trees you didn't feed.
+   - Press **Save & Send**.
+5. Wait for the next Async Cycle. The page should change to "Applied: Orangerie, N plants: …", and the care entries should show on each tree's page on Annabelle.
+
+**Things I noticed on Annabelle**
+- No tree has a Size or a Claude recommendation yet, so the "Claude's litres" and "Feed Claude's picks" buttons won't do anything for now. Filling those in is Phase 3.
+- "bough soil" is still listed as a plant, and "Buddhas hand main area" and "Mandarin" have no area. Only Orangerie trees will show in the round, plus a "Not in an area" choice for those two.
+- I can't SSH into Paula3 to look at its war, so I can't confirm the page there until you've rebuilt it.
+
+--- USER ---
+forgot to restart tomca just did
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Restarting Tomcat fixed the Paula side: the new handler is running, and Paula3 fetched Annabelle's list (13 plants and beds, 1 fertilizer). The Care Round page still gives a 404, though. `src/main/webapp/careround/index.html` is still not committed, so the war built from git leaves it out.
+
+What to do now:
+1. In PaulaDeployer:
+   ```
+   git add src/main/webapp/careround/index.html
+   git commit -m "Care Round page"
+   git push
+   ```
+2. Rebuild on Paula3 and restart Tomcat again.
+3. On the phone, open Paula Deployer and press **Care Round**.
+
+There's also a small issue I can fix later if you want. Paula's servlet sends text as Latin-1, so a character like the "²" in the Amgrow label rate arrives garbled on the phone. The round itself isn't affected, because the label rate isn't shown and trees are matched by their ids, not their names. A tree name with an accent or a curly apostrophe would also show garbled.
+
+--- USER ---
+<task-notification>
+<task-id>bk4lm0f0e</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Nothing has changed since my last message. The Care Round page on Paula3 will keep giving a 404 until `src/main/webapp/careround/index.html` is committed and Paula3 is rebuilt, with Tomcat restarted after the build.
+
+--- USER ---
+<task-notification>
+<task-id>bb5oshu7l</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The Care Round is still blocked on the same thing. To make the page work on Paula3:
+1. Commit `src/main/webapp/careround/index.html` in PaulaDeployer.
+2. Rebuild on Paula3.
+3. Restart Tomcat.
+
+--- USER ---
+<task-notification>
+<task-id>be0twum8d</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Still waiting on the same step. The Care Round page won't open on Paula3 until `src/main/webapp/careround/index.html` is committed in PaulaDeployer, Paula3 is rebuilt, and Tomcat is restarted.
+
+--- USER ---
+ok, i just saw the page and there is one thing, all the current ones in the orangerie were watered and fertilized yesterday except for the big meyer lemon and  buddhas hand next to big meyer . so it would be good to be able to say for all trees, but then have a button that would remove a tree from the batch that way i could just do the for all trees and then click on "Not this one" button  to quickjly remove the two that are not
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+I'll add a "Not this one" button to each tree card. A tree you press it on is greyed out, left out of the round, and skipped by the "For all trees" buttons. "Include again" undoes it.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Running your flow on the fake Pi: fill litres for all trees, feed all, then "Not this one" on two trees:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+It works. Only the lime is in the round, and "Feed every tree" left the two skipped trees alone. One fix: skipped cards kept their green "entered" border, which I'm removing now.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Each tree card now has a **"Not this one"** button at the top right. I tested it on a fake Pi with three trees (filled litres for all, fed all, then left two out), but it isn't on Paula3 yet.
+
+What it does:
+- **Removes the tree from the round.** The card greys out and collapses, its litres and feed are cleared, and the button changes to "Include again".
+- **"For all trees" skips it.** The fill and feed buttons leave a removed tree alone, whether you remove it before or after using them.
+- **The bottom bar counts it**, for example "11 trees · 220 L · 11 fed · 2 left out".
+- **It survives a reload.** The phone's saved draft remembers which trees you took out.
+
+For yesterday's round in the Orangerie:
+1. Set "When" to yesterday's time.
+2. Under "For all trees", type the litres and press **Every tree with no litres yet**.
+3. Choose the Amgrow food, type the amount, and press **Feed every tree**.
+4. Press **Not this one** on Big Meyer lemon and on Buddhas hand next to Big Meyer.
+5. Press **Save & Send**.
+
+To get it onto Paula3, commit and push `src/main/webapp/careround/index.html` in PaulaDeployer, then rebuild on Paula3 and restart Tomcat.
+
+--- USER ---
+<task-notification>
+<task-id>bmyy6k1sm</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The "Not this one" button is ready but not on Paula3 yet. To get it there:
+
+1. Commit and push `src/main/webapp/careround/index.html` in PaulaDeployer.
+2. Rebuild on Paula3.
+3. Restart Tomcat.
+
+--- USER ---
+ok done that, however yesterday i also did 3 kiwis, 2 pear trees and 5 hops , they are in a different area that is not created so when i added them  left them without an area, i cant find them anyqwere
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Checking Annabelle for where those trees ended up:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+They're in Annabelle's **Arrivals**, not lost. Your soil visits from yesterday morning had no existing plant to go to, so all 10 are waiting there to be filed:
+
+- **Kiwis:** Female Kiwi West, "Make Kiwi" (I guess you meant "Male"), Female Kiwi East
+- **Pears:** Pear, Pear Dwarf Cool Crisp
+- **Hops:** Chinook, Jakes Gold, Saaz, Target, Fuggle
+
+The Care Round only lists plants that have been filed, so these won't show in it until they are.
+
+**To file them** on Annabelle's Field Records (`http://annabelle-teleonome.local:8095/fieldrecords/`):
+1. Create the area with **+ Area** (for example "Orchard", or one area for the kiwis, pears and hops each). Wait one Async Cycle for it to appear.
+2. Open **Arrivals (10)**. For each visit, choose Plant and the new area, then press **File as new**. Fix "Make Kiwi" before filing it. One code covers them all if you do them within a few minutes; they're applied together in the next cycle.
+3. In the Care Round on the phone, press refresh, choose the new area, and enter yesterday's watering and feeding. One round per area.
+
+That's still 10 clicks to file them. I could add a **"File all as new"** button to the Arrivals page: tick the visits, choose the area, then send once with one code. It's a framework change, so it needs another build and restart. Should I build it, or will you file these 10 by hand?
+
+--- USER ---
+yes build the file all as new button, and one more thing, i just created an area, again i have to wait  for the async cycle completes before ui can create another area, we should make it so that executing an action that requires async cycle processing is not blocking just get queued so that i can make many action witout having to wait
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Looking at how the pages send and wait for actions, and at how filing works:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Now the page script. Replacing `frAct`/`frWait` with the queue:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Now the Arrivals page: a tick box on each visit, and the "File ticked as new" form at the top.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The arrivals page needs `FieldRecordsSync`, which isn't in the old `target/classes`. Compiling that package into the scratchpad as well:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The test receiver can serve every page now. Restarting it with fresh data and running the flow again:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The whole flow works: four actions sent back to back without waiting, applied in order, with the arrivals all filed. Checking the screenshots:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The screenshot matches: queued cards greyed out, the queue panel at the bottom, and "Refresh to see 3" while the last action waits. Stopping the test receiver and saving notes:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Both changes are written in the framework and tested locally. They need a build before you can use them on Annabelle.
+
+**1. File several as new (Arrivals page)**
+- Each visit has a **tick** box. A new box at the top has Plant/Bed, an area list with **New area…** at the end, and **File ticked as new (n)**.
+- Names come from each visit's own name box, so fix "Make Kiwi" there before ticking it.
+- A new area typed in that box is created by the same action, so you don't need "+ Area" first.
+- All checks run first; if any fails, nothing is filed.
+
+**2. Actions no longer block** (every Field Records page, including the pills on the Home page)
+- After you send an action the button is free again straight away. Nothing waits or reloads on its own; the message says "Queued – you can carry on".
+- A small panel at the bottom right shows each action: ⌛ waiting, ✓ done with what it did, or ✗ refused with the reason. It stays with you from page to page. When something is done it offers **Refresh to see n**.
+- An area you just queued shows at once in every area list as "Hops (being made)", so you can file into it straight away. Actions are applied in the order you sent them.
+- The care popup closes by itself once it's queued.
+- A code you typed more than 12 minutes ago isn't used again. Annabelle refuses codes older than 15 minutes, and refused codes count towards her lockout.
+- Up to 60 actions can wait at once (it was 20).
+
+**Test:** I ran the real receiver and pages locally against 10 arrivals named like yours, with a loop standing in for the Async Cycle. I sent four actions back to back:
+- "+ Area Hops"
+- file the 5 hops into "Hops (being made)"
+- rename "Make Kiwi" to "Male Kiwi" and file the 3 kiwis into a new area "Kiwis"
+- file the 2 pears into a new area "Pears"
+
+All four were applied in order and Arrivals ended empty. The screenshot is at `/tmp/claude-1000/s/423870049388/scratchpad/fr1.png`.
+
+**To get it running:** commit, build and deploy the framework (`FieldPacketListener`, `FieldRecordActions`, `FieldRecordPages`, `FieldSubjects`), then Hypothalamus, then restart Annabelle. PaulaDeployer and the Home page don't change.
+
+**Then:**
+1. Open Arrivals and do the kiwis, pears and hops as above. You can send them one after another without waiting.
+2. In the Care Round on the phone, choose each new area and enter yesterday's watering and feeding.
+
+You already created an area today. If it's one of these (Hops, Kiwis or Pears), choose it from the list instead of typing it as a new area. A new area with the same name would be refused.
+
+--- USER ---
+<task-notification>
+<task-id>by2fae27w</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+"File several as new" and the queued (non-blocking) actions are written and tested locally, but they aren't on Annabelle yet. The next step is yours: build and deploy the framework, then Hypothalamus, then restart Annabelle.
+
+--- USER ---
+i created an area called an orchard, i will add the kiwis and the pears, i need to createa another area called a Hop Yard then add the hops to them
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Annabelle now has the Orchard area, and all 10 visits are still waiting in Arrivals. She's still running the old build, though: the Arrivals page has no tick boxes and no queue yet. You can file them either way.
+
+**Option A: deploy first (recommended)**
+Build and deploy the framework, then Hypothalamus, then restart Annabelle. On the Arrivals page:
+1. Type the code.
+2. Tick the 3 kiwis and the 2 pears (fix "Make Kiwi" in its name box first). Choose **Orchard**, then press **File ticked as new**.
+3. Without waiting, tick the 5 hops. Choose **New area…**, type **Hop Yard**, and press **File ticked as new**.
+4. The panel at the bottom shows both actions. They're applied together in the next Async Cycle; then press **Refresh**.
+
+That's two clicks and one code.
+
+**Option B: right now, with the current build**
+1. **+ Area** → "Hop Yard". Wait for the Async Cycle to finish.
+2. In Arrivals, file each visit with **File as new**. Choose Orchard for the kiwis and pears (fix "Make Kiwi" first) and Hop Yard for the hops. That's 10 clicks, each waiting for its own message.
+
+Once they're filed, open the Care Round on the phone. Choose **Orchard** and enter yesterday's watering and feeding for the kiwis and pears. Then do the same for **Hop Yard**.
+
+--- USER ---
+wait i am deploying annabelle
+
+--- CLAUDE ---
+Go ahead. Once she's restarted, tell me and I'll check that the new Arrivals page (tick boxes and the queue panel) is live before you file them.
+
+--- USER ---
+i like how you made the care round button green , i think we need to rename the Test Soil Sensor to "Soil Sample" and make it the same color as the Care Round, i dont lke that green  since we are talking about Soil why dont you choose a more eartly color but soft and meka the sol sample and care round that one, also Care Round is fussy, this is about Areas lets call it "Pending Samples (5)" where 5 is the number of pendinf samples
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+I'll rename the button and change the colour now. "Pending Samples (5)" I'll ask about at the end.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Two of the three changes are done in PaulaDeployer:
+- **"Test Soil Sensor" is now "Soil Sample"**, on the button and on the title of its screen.
+- **Soil Sample and Care Round are both a soft clay brown** (#8f6a4e) with white text, which is easy to read in sunlight. I also updated the page's version number so phones load the new colour instead of the old cached one.
+
+To see them, commit `index.html` and `css/style.css`, rebuild on Paula3 and restart Tomcat.
+
+I'm not sure what you mean by "Pending Samples (5)". Two readings:
+1. **The "Arrivals (n)" pill on Annabelle's Home page.** It's about areas: soil samples waiting to be filed into an area. It would become "Pending Samples (10)" today, and the Arrivals page title would change to match. I think this is what you mean.
+2. **The Care Round button on Paula.** It would become "Pending Samples (5)", with 5 being the soil samples on Paula not yet sent to Annabelle. But that button is for watering and feeding, not samples, so it would need a different name, for example "Water & Feed".
+
+Which one is it? If it's 1, I'll rename it in the framework and in `HomePagePillsTeleonomeHost.js`.
+
+--- USER ---
+the Care Round button should be renamed to "Pending Samples"
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+I renamed the button on Paula's main screen to **"Pending Samples"**, still in the clay brown. It opens the same watering and feeding page, whose heading still says "Care Round". If you want the heading to say "Pending Samples" too, or a number on the button, tell me what it should count.
+
+To get it onto Paula, commit `index.html` and `css/style.css` in PaulaDeployer, rebuild on Paula3 and restart Tomcat.
+
+--- USER ---
+<task-notification>
+<task-id>b2kfeqwlq</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Nothing new from me since my last message. When Annabelle is back up, tell me and I'll check that the new Arrivals page is live before you file the kiwis, pears and hops.
+
+--- USER ---
+make the clay a bit lighter, and move the Soil Sample and Pending Samples to be on a line by themselves belowe  the blue buttons and above the yellow
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Checking it at phone width:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Done. Soil Sample and Pending Samples now sit on their own row, below the blue buttons and above the yellow ones, at full width side by side. The clay is lighter now (#b99474).
+
+To keep them readable in the sun, the text is now dark brown instead of white. White text on a clay this light would be too faint (about 2.8:1). If you'd rather keep white text, I can use a shade between the old and the new one, but it would be a bit less readable.
+
+To get it onto Paula, commit `index.html` and `css/style.css` in PaulaDeployer, rebuild on Paula3 and restart Tomcat.
+
+--- USER ---
+<task-notification>
+<task-id>bsrr1exru</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The Paula button changes (the new row and the lighter clay) are written in PaulaDeployer but not on Paula3 yet. Commit and rebuild when you're ready. Annabelle's new Arrivals page also still needs checking once she's back up after your deploy; tell me when she is.
+
+--- USER ---
+annabelle is back up, check it
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The new build is live. Running the Arrivals page in headless Chrome to check its script loads cleanly (read-only, nothing sent):
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Annabelle is running the new build, and the Arrivals page works: I loaded it in a headless browser without sending anything, and the script ran with no errors.
+
+- **Arrivals** has the "File several as new" box at the top and a tick box on each of the 10 visits.
+- **The area list** offers No area, Orangerie, **Orchard**, and **New area…**.
+- **The queue panel** is in the page and ready.
+
+**What to do now** on `http://annabelle-teleonome.local:8095/fieldrecords/arrivals/`:
+1. Type the code at the top.
+2. In the "Make Kiwi" card, change the name box to "Male Kiwi".
+3. Tick the 3 kiwis and the 2 pears. Choose Plant and **Orchard**, then press **File ticked as new (5)**.
+4. Straight away, tick the 5 hops. Choose **New area…**, type **Hop Yard**, then press **File ticked as new (5)**.
+5. The panel at the bottom right shows ⌛ for both. After the next Async Cycle they turn ✓; then press **Refresh**.
+
+After that, open **Pending Samples** on the phone and enter yesterday's watering and feeding: first for **Orchard**, then for **Hop Yard**. If the new areas don't show yet, reload the page so Paula asks Annabelle for the list again.
+
+--- USER ---
+<task-notification>
+<task-id>bs4l82vkq</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The new Arrivals page is live on Annabelle and ready for you to file the kiwis, pears and hops. Once you've done it, tell me and I'll check that they're filed and that the Orchard and Hop Yard areas show up.
+
+--- USER ---
+i did it once just now and  they are back as if i did not
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Nothing was filed: Annabelle still shows 10 waiting and no Hop Yard. Looking in her logs for what happened to the action:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Both actions arrived, but Annabelle refused them because of the code ("Code Refused=2" at 10:57). Finding the reason:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Nothing was filed: Annabelle refused both actions because the code was wrong. They arrived at 10:57, and her ESP32 rejected the code they carried, **982167**. Before this build, the page kept the last code you typed for the rest of the browser session and filled it in for you, so it most likely sent an old code (from when you made Orchard) instead of the current one. The panel at the bottom right should show both as ✗ with "wrong code".
+
+**Do it again now, with a fresh code:**
+1. Reload the Arrivals page.
+2. **Delete what's in the code box and type the code showing on your authenticator right now.**
+3. Fix "Make Kiwi" to "Male Kiwi", tick the kiwis and pears, choose **Orchard**, and press **File ticked as new**.
+4. Tick the hops, choose **New area…**, type **Hop Yard**, and press **File ticked as new**.
+
+**Be careful with the code this time.** Annabelle counted 982167 as one wrong code at 10:57. After two wrong codes in an hour she stops checking codes until that hour has passed, which here means until about 11:57. That limit protects the ESP32, which locks itself after 5.
+
+**The fix (in the framework, not built yet):**
+- The page only fills in a code you typed less than 12 minutes ago. Anything older, or a code of unknown age like yours, is cleared, so you always type a fresh one.
+- It's one file, `FieldRecordPages.java`. Build it whenever suits you.
+
+You don't need to wait for this fix today: typing a fresh code by hand works on the current build.
+
+--- USER ---
+yes  i forgot to put the code, here is a mistake, the code field always has  value, so its easy to miss, we should make it that the code field is always empty and when you click and action that uses the code, check to see if its emtpy
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+I'll make the code box always start empty and never be filled in by the page. The code you type stays in the box only while you stay on that page, so several actions in a row still need just one code. It's cleared after 12 minutes, and any action with an empty box stops and asks for the code.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The change is made and compiles. I didn't click through it in a browser this time; I only checked that the page script loads without errors.
+
+- **The code box is always empty** when a Field Records page opens. The page no longer remembers codes between pages or reloads.
+- **Any action with an empty box stops.** It shows "Type the 6-digit code first – the code box is empty", then jumps to the box and puts the cursor in it.
+- **Within one page, one code covers several actions.** You type it once and send several things in a row, for example both "File ticked as new" batches.
+- **After 12 minutes the box is cleared** and the page asks for the current code instead of sending one Annabelle would refuse.
+
+It's one file in the framework, `FieldRecordPages.java`, and it also includes the fix from my last message. It goes live on your next framework build and Annabelle restart.
+
+Until then, the current build still fills the box from earlier, so clear it and type the code showing now before filing the kiwis, pears and hops. Annabelle has already counted one wrong code; one more before about 11:57 and she'll stop checking codes until then.
+
+--- USER ---
+also make it so that  when you click on the Diagnostics, the  Asynchronous  button is clicked by default
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The Diagnostics page is redrawn on every pulse, so the default has to apply only when you open the page, not on each redraw. Finding where the page gets opened:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Opening the Diagnostics page now shows the **Asynchronous** view straight away, with its button already selected.
+- **Pulse redraws keep your choice.** While you stay on the page, the redraw every pulse keeps whatever you have open, so switching to Memory or closing Asynchronous sticks.
+- **Every fresh open starts on Asynchronous**, even if you left the page on another view.
+- **One exception:** when the Hypothalamus is stopped for maintenance, the page keeps its Fertilizer view.
+
+It changes two files in teleonomewebapp, `RenderingEngine.js` and `templates/DiagnosticsBar.js`. Both pass a JavaScript syntax check, but I haven't opened the page in a browser.
+
+To use it, rebuild teleonomewebapp from the local folder and deploy it to Annabelle. `index.html` in that repo also shows as modified; that's the older uncommitted Home page work, not something from today, so include it in the build as before.
+
+--- USER ---
+you know what, we should have an AI banner bellow the main pills and above the content, it should only be there when there is ai  activity, then wen clicking on the settingsd  you go to analysis, make that into Pills, the first one is the Request Log and the content of twaht today is Ana,ysis  put it in a pill called "Configuration"
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Looking at how the Home page pills, the analysis pages and Claude's background work fit together:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Now the `ai.json` endpoint, and the two pills on the Analysis pages:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Framework compiles. Now the Home page: the banner under the pills, and the cog opening the Request Log.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Testing `ai.json` and the Analysis pills with the local receiver, with a fake analysis "running":
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+`ai.json` and the Analysis pills work. Now checking the banner script by loading the Home page JS on a test page, with only the field-records helpers stubbed to point at the local receiver:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The banner shows correctly under the pills with a live `ai.json`. Stopping the test receiver:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The AI banner and the Analysis pills are built and tested in the scratchpad. Nothing is deployed yet.
+
+**AI banner** (Annabelle's Home page)
+- It sits under the main pills and above what they show. It only appears while Claude is working: analysing a soil visit, or reading the label on a fertilizer bag photo.
+- It reads, for example, "● Claude is working · analysing Big Meyer lemon, visit of 2026-12-03 09:38 (2 min) · Request Log ›". It's soft purple, with a slowly pulsing dot so it doesn't look like the earth-coloured field buttons.
+- Clicking it opens the Request Log.
+- It checks every 10 seconds and disappears when the work is done.
+- It shows only work Claude is doing at that moment. Something still waiting for the next Async Cycle, like a bag photo you've just sent, appears only once Claude starts on it.
+
+**Settings cog → Analysis, now with pills**
+- **Request Log** (first, and what the cog opens): the log of Claude's requests.
+- **Configuration**: everything the Analysis page had until now (on/off, model, effort, API key, credits).
+
+**Tests:** I ran the receiver locally with a fake analysis in progress:
+- `ai.json` answered with the work in progress, and other pages are allowed to read it.
+- Both Analysis pages show the two pills, each with the right one selected.
+- The banner drew correctly from that live answer. The screenshot is at `/tmp/claude-1000/s/423870049388/scratchpad/banner.png`.
+
+**To build and deploy:**
+- **framework:**
+  - new: `AiActivity.java`
+  - changed: `FieldRecordAnalyzer`, `InputIdentifier`, `FieldRecordPages`
+  - `FieldRecordPages` also carries the empty code box from earlier.
+- **teleonomewebapp, built from the local folder:**
+  - `HomePagePillsTeleonomeHost.js` (banner and cog)
+  - `RenderingEngine.js` and `templates/DiagnosticsBar.js` (Asynchronous opens by default)
+  - `index.html` as before.
+
+Order: framework, then Hypothalamus, restart Annabelle, then the teleonomewebapp war.
+
+--- USER ---
+<task-notification>
+<task-id>birt498hq</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Nothing has changed since my last message. Next is your build and deploy: framework, then Hypothalamus, restart Annabelle, then the teleonomewebapp war.
+
+--- USER ---
+<task-notification>
+<task-id>bwmc2n53j</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+I'm still waiting on your build and deploy before I can check anything on Annabelle. That's the framework, then Hypothalamus, a restart of Annabelle, then the teleonomewebapp war.
+
+--- USER ---
+can you check if everything is runing correctly
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Everything is deployed. Checking the Hypothalamus, the filed trees, and Paula's link to Annabelle:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Nearly everything checks out. The log has 20 "Exception" lines, so I'm looking at what they are:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Everything is deployed and working.
+
+**Annabelle (framework)**
+- The Hypothalamus is pulsing: the last Async Cycle was at 12:13 and finished without errors. Her ESP32 is accepting codes again; the last three checks, up to 12:15, were all valid.
+- **Your filing worked.** Arrivals is empty, and the 10 trees are in their areas:
+  - **Orchard:** Female Kiwi East, Female Kiwi West, Make Kiwi, Pear, Pear Dwarf Cool Crisp
+  - **Hop Yard:** Chinook, Fuggle, Jakes Gold, Saaz, Target
+- The new pages are live:
+  - `ai.json` answers "not active", so no banner shows right now, as expected.
+  - The Analysis pages have their Request Log and Configuration pills.
+  - The code box now starts empty.
+
+**Home page (teleonomewebapp):** the AI banner and Diagnostics → Asynchronous code are both in the deployed files.
+
+**Paula3 (PaulaDeployer)**
+- Soil Sample and Pending Samples are on their own row in the light clay colour.
+- The Care Round page is up, with "Not this one" on each tree card.
+- Paula reaches Annabelle directly (not the saved copy) and sees all 23 trees and all three areas.
+
+**Two small things**
+1. **"Make Kiwi" was filed with the typo**, so its name box wasn't changed before the batch. There's no rename action for a plant yet. Do you want one ("Rename" on the plant's page)?
+2. **Serial read timeouts:** the log has a handful of "read timed out" messages from Annabelle's ESP32 serial link, at 12:10, 12:12 and 12:14, just after the restart. Each time the next command was answered, so it isn't blocking anything. I'll keep an eye on it if it keeps appearing.
+
+The next step is yours: open **Pending Samples** on the phone and enter yesterday's watering and feeding for Orangerie (using Not this one on the two you skipped), Orchard and Hop Yard.
+
+--- USER ---
+yes add a rename button for plants
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The code box was in the Move card, below the new Name card. I'll move it up into the Name card so it comes first, then test the rename on the local receiver.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+My test script picked up a `data-arrival` string from the page's own JavaScript. Fixing the test, not the code:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The rename works. Stopping the test receiver:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Plants and beds now have a Rename button. It's in the framework, tested on a local copy of Annabelle's receiver, and not built yet.
+
+**What you'll see:** each plant's page has a new **Name** card at the top of its editing section: a box with the current name and a **Rename** button. The 6-digit code box is now in that card, ahead of Size, Move and Delete. Renaming works like every other action: it's queued, shown in the panel, and done at the next Async Cycle.
+
+**What a rename changes:**
+- Only the name changes. The plant keeps its id, so its visits, care entries, Paula's tree list and the copy on devices all stay attached. On the next sync, Annabelle's records and devices.digitalstables.com show the new name.
+- The old name is kept in the record under "Former Names", with the date.
+- Two plants or beds can't have the same name (capitals and spaces are ignored when comparing). It's refused with "there is already a plant or bed called …".
+
+**Tested on a local copy of Annabelle's receiver:**
+- I filed 10 trees with your names, including "Make Kiwi".
+- Renaming "Make Kiwi" to "Male Kiwi" worked: the page title and the tree list changed, and "Make Kiwi" was kept as a former name.
+- Renaming another kiwi to "male  kiwi" was refused as a duplicate.
+
+**To use it:**
+1. Build and deploy the framework (`FieldRecordActions`, `FieldRecordPages`, `FieldSubjects`), then Hypothalamus, then restart Annabelle.
+2. Open Orchard → Make Kiwi, type "Male Kiwi" in the Name box, type the code, and press **Rename**.
+
+--- USER ---
+<task-notification>
+<task-id>b7vy16xnk</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The Rename button for plants and beds is written and tested, but not on Annabelle yet. Once you've built and deployed the framework and Annabelle has restarted, you can rename "Make Kiwi" to "Male Kiwi" from its page in Orchard.
+
+--- USER ---
+<task-notification>
+<task-id>bltqzkywr</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+I'm still waiting on your framework build and Annabelle restart before you can use the Rename button.
+
+--- USER ---
+ok deployed, check it to see that i am running the latest
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+You're running the latest. Everything from today is live on Annabelle:
+
+- **Rename:** Make Kiwi's page has the new Name card with the Rename button, and its code box is in that card.
+- **Empty code box:** the box starts empty on every page and is never filled in for you.
+- **AI banner:** `ai.json` answers, and right now says Claude isn't working, so no banner shows.
+- **Analysis pills:** the cog opens on the Request Log pill.
+- **The Hypothalamus is pulsing.** The last Async Cycles ran at 13:21 and 13:22 with no errors.
+
+The Home page changes (AI banner, Diagnostics opening on Asynchronous) and Paula3's changes (new button row, Care Round with "Not this one") were already checked earlier and are unchanged.
+
+What's left is on your side:
+1. Open **Orchard → Make Kiwi**, type "Male Kiwi" in the Name box, type the code, and press **Rename**.
+2. On the phone, use **Pending Samples** to enter yesterday's watering and feeding for Orangerie, Orchard and Hop Yard.
+
+--- USER ---
+i dont see a rename buttonm when i go to the make kiwi
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The page Annabelle serves for Make Kiwi does have the Rename button. Rendering it to see where it lands:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- USER ---
+[Image: original 420x2600, displayed at 416x2576. Multiply coordinates by 1.01 to map to original image.]
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Checking it on the local receiver: file a Make Kiwi, open its page, and click **rename**:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Understood: a pencil icon by the name that opens one Edit panel at the top with Name, Size, Area and Delete, in place of the cards at the bottom. Let me look at the screenshot first, then rework it.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+I'll rebuild it to match: a ✎ pencil beside the name opens one **Edit** card at the top. Name, Size, Area, Delete and the code box all go in it, and the cards at the bottom go away.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Double escaping on the delete confirm. Removing my extra `esc()`:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Writing that test script out in full instead of patching it with `sed`:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- USER ---
+This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.
+
+<system-reminder>
+<tools-used-before-summary>Bash, Monitor, Read, ToolSearch, Write</tools-used-before-summary>
+</system-reminder>
+Summary:
+1. Primary Request and Intent:
+   - **Resume prompt (pasted), main task: batch care entry.** Ari wants to enter many irrigations and fertilizations, then send them with one click and one code, applied in one Async Cycle.
+     - Ari's answers: use the phone (in the orchard the phone is on Paula's own SSID), one round per area, "build it and we can review the work".
+   - **"Not this one" button** on each tree card in the Care Round: fill "For all trees", then quickly remove the few trees that weren't done.
+   - **"File all as new" on Arrivals**, plus non-blocking actions: an action that needs the Async Cycle should be queued, so Ari can send many actions without waiting (for example, create an area, then create another one straight away).
+   - **The code box must always be empty** when a page opens. Each action checks whether it's empty. (Ari had forgotten the code, and the prefilled old code was refused.)
+   - **PaulaDeployer toolbar:**
+     - Rename "Test Soil Sensor" to "Soil Sample".
+     - Rename the Care Round button to "Pending Samples" (Ari's explicit final instruction; the button still opens the care round page).
+     - Both buttons in a soft, earthy clay colour, made a bit lighter on request.
+     - Both on their own row, below the blue buttons and above the yellow ones.
+   - **Diagnostics:** when you open Diagnostics, the Asynchronous button should be selected by default.
+   - **Most recent request:** an AI banner below the main pills and above the content, shown only when there is AI activity. Clicking the settings cog goes to Analysis, which becomes pills: the first pill is "Request Log", and today's Analysis content goes in a pill called "Configuration".
+
+2. Key Technical Concepts:
+   - **Annabelle Teleonome (Raspberry Pi)** runs the framework's FieldPacketReceiver (port 8095).
+     - POST /fieldpacket for packets (zip: manifest.json + data.json, X-Totp-Code header). GET /fieldpacket/<id> returns the state (Inbox, Ingested, Rejected, Unknown, Arrivals, Done), now with "Result" for ingested packets.
+     - POST /fieldaction for actions; GET /fieldaction/<id> for their state.
+     - Codes are checked once per Async Cycle by the ESP32's VerifyUserCode. Codes are valid up to about 15 minutes; CODE_MAX_AGE_MS is 14 minutes. The receiver allows at most 2 wrong codes per hour (the ESP32 locks after 5).
+     - Inbox items are applied in lastModified order.
+     - FieldPacketProcessor subclasses are found by reflection as `<Packet Type>PacketProcessor`.
+   - **PaulaDeployer:** a Tomcat webapp on Paula's Pi (paula3.local:8080). Handlers are `formName=<X>` → `<X>ProcessingHandler` via PaulaDeployerServlet. Paula's TOTP comes from the `GetCommandCode` serial command through PaulaRadio. The Pi fetches Annabelle's subjects.json, because phones can't resolve .local names.
+   - **Home page:** teleonomewebapp's HomePagePillsTeleonomeHost.js uses DeviceViewsTabs (deviceviews-tabs.js). Pills are built-ins with {id, name, available, show, hide, creator?, settings?}. The Field Records pages are shown in an iframe laid over dsFieldRecordsSlot.
+   - **Field Records data:** plants/<id>/record.json, inputs/<id>/input.json and areas.json under FieldPackets. FieldPackets is root-owned (drwxr-x---), so pi can't read it over ssh. Logs are readable in /home/pi/Teleonome/logs/HypothalamusStdout.log.
+   - **Testing approach:**
+     - Standalone javac into the scratchpad.
+     - Harness classes in the scratchpad (CareRoundTest, E2E, and Live: a local receiver plus a fake Async Cycle).
+     - Headless Chrome screenshots, a Python mock server, and a CDP driver via `node --experimental-websocket`.
+
+3. Files and Code Sections:
+
+   **Framework** (/home/ari/Data/Teleonome/framework/src/main/java/com/teleonome/framework/microcontroller/fieldpacketreceiver/). The first batch was committed by Ari ("irrigation" commits 540a482 and 11acbff). Later changes are uncommitted.
+
+   - **FieldSubjects.java**
+     - `addCare` was refactored into `static JSONObject careEntry(FieldPacketSettings s, JSONObject a, Map<String,JSONObject> inputCache)` (validates and builds) plus a writer.
+     - New `public static String addCareRound(FieldPacketSettings s, String roundId, JSONArray entries)`:
+       - all or nothing: checks every entry first, then writes each record once under RECORD_LOCK
+       - adds "Round Id" to each entry
+       - an error names the tree, e.g. "Lemon 2: no input …"
+       - MAX_ROUND_ENTRIES = 400
+     - New `public static String fileArrivals(FieldPacketSettings s, JSONArray arrivals, String type, String area, boolean createArea)`:
+       - checks every arrival exists, names are non-empty, and there are no duplicate record ids
+       - creates the area first if createArea and it doesn't exist
+       - then calls createSubject, addVisit and deleteDir for each
+       - returns e.g. "Area Kiwis made; 3 filed into Kiwis: …"
+   - **CareRoundPacketProcessor.java** (new)
+     - Packet version 1. data.json: {area, time "yyyy-MM-dd HH:mm", note, entries:[{target, name, litres?, inputs?:[{inputId,name,amount,unit}], note?}]}.
+     - Litres become an Irrigated entry, inputs a Fertilized entry. The round's note is appended to each entry's note.
+     - Returns {"Summary": "<area>, N plants: …"}.
+   - **FieldPacketSettings.java**
+     - `public static final String[] ALWAYS_ACCEPTED = { "CareRound" };` is added both before the early return and after the config loop.
+   - **FieldPacketReceiverWriter.java**
+     - The log line uses where.optString("Summary").
+     - Writes `FieldPacketStore.RESULT_FILE` ("result.txt") in the store dir when there is a Summary.
+     - Existing behaviour seen in the logs: `ingestionResults = r + "|Code Refused=" + refused`.
+   - **FieldPacketStore.java**
+     - `RESULT_FILE = "result.txt"`; state() adds "Result" for Ingested.
+   - **FieldRecordActions.java**
+     - "fileArrivals" added to ACTIONS. Case: `return FieldSubjects.fileArrivals(s, a.optJSONArray("Arrivals"), a.optString("Type"), a.optString("Area",""), a.optBoolean("Create Area", false));`
+     - Doc line added for it.
+   - **FieldPacketListener.java**
+     - `MAX_WAITING_ACTIONS = 60`, used for /fieldaction. MAX_WAITING stays 20 for packets.
+   - **FieldRecordPages.java**
+     - subjectsJson adds per subject Size, Recommendation, "Last Irrigated" / "Last Fertilized" (the latest by Time), plus a top-level "Inputs" list (Input Id, Name, Brand, Kind, Unit, Label Rate).
+     - SCRIPT was rewritten:
+       - frCode(): no sessionStorage. It alerts "Type the 6-digit code first - the code box is empty." and focuses the box, and refuses a code typed more than 12 minutes ago (window.frCodeAt is set on input).
+       - frLabel, frQ/frQSave/frQAdd (localStorage 'frQueue'), frQPoll/frQTick (polls /fieldaction/<id> every 4 s), frQDraw (fixed #frQ panel with ⌛/✓/✗, "Refresh to see n", hide, ×), frQDismiss, frQRefresh, frAreas (adds pending areas to select.frArea as "(being made)"/"(made)").
+       - frAct: queues without reloading, marks arrival cards `.queued`, resets the createArea form, closes a dialog.
+       - frPhoto uses frQAdd(...,'input'). frWait was removed.
+       - DOMContentLoaded clears #frCode and #frCode2, adds the input listener, then frQDraw() and frQPoll().
+     - CSS added for #frQ and .queued.
+     - areaSelect adds class "frArea".
+     - Arrivals page:
+       - a "File several as new" card (Plant/Bed select, area select with "New area…" (value __new) revealing an `na` input, a "File ticked as new (n)" button, a "tick all" link)
+       - an inline script with frTickCount and frFileAll(f)
+       - each arrival card has `data-arrival` and a `.frTick` checkbox
+     - Latest (uncommitted, compiled):
+       - /ai.json route: `json(ex, AiActivity.status().toString())`, CORS * via json()
+       - `private static String analysisPills(boolean log)`: a tbb pill bar with "Request Log" (/fieldrecords/analysis/log) first and "Configuration" (/fieldrecords/analysis)
+       - analysisLogPage and analysisPage headers are now `<nav><a href="/fieldrecords/">Field Records</a></nav><h1>Analysis</h1>` + analysisPills(true or false). They still pass the page() titles "Request log" and "Analysis".
+   - **AiActivity.java** (new): a static map. `start(kind, what)` returns a long id; `end(id)`; `status()` returns {"Active", "Work":[{"Kind","What","Since"}], "Now"}.
+   - **FieldRecordAnalyzer.java and InputIdentifier.java**: `long aiWork = AiActivity.start("Analysis", plant + ", visit of " + visitTime)` (or "Input", "the label of …") before the request try, and a `finally { AiActivity.end(aiWork); }`.
+
+   **PaulaDeployer** (/home/ari/Data/DigitalStables/PaulaDeployer). Ari committed the "irrigation" commit f2df1a6; later changes are uncommitted.
+   - **utils/CareRounds.java** (new)
+     - Storage: /home/pi/paulauploader/careround/<id>/round.json, plus subjects.json as a cache.
+     - Methods: save(id, round) (validates; keeps packetId when re-saving), editable, packetId, markSent, markState (with result), delete (moves to deleted/), packetData, read, all, dir, cacheSubjects, cachedSubjects.
+   - **utils/FieldPacketSender.java**: `buildCareRoundPacket(round, packetId)` and `state(receiverUrl, packetId)` (GET).
+   - **forms/CareRoundProcessingHandler.java** (new): actions subjects (falls back to the cache, with cached/cachedAt/why), list, get, save, send (GetCommandCode, then POST), state, delete.
+   - **webapp/careround/index.html** (new phone page)
+     - Area, When, round note.
+     - "For all trees": litres with "Every tree with no litres yet" and "Claude's litres"; fertilizer rows with "Feed every tree", "Feed Claude's picks", "Clear every tree".
+     - Tree cards: name/size, Claude advice, last watered/fed, litres, Claude chip, Feed toggle with rows, note.
+     - "Not this one" / "Include again" (setSkip, skippedIds; skipped trees are excluded from collect and from the bulk buttons; the draft keeps skipped; skipped cards lose the green "on" border).
+     - Sticky bar with summary and Save & Send; draft in localStorage 'pdCareDraft'; Rounds list with Send/Check/Change/Delete; watch() polls the state.
+   - **webapp/index.html**
+     - New row after Lora Sniffer: `<div class="pd-toolbar-row"><button id="test-soil-btn" class="btn btn-earth pd-toolbar-btn">Soil Sample</button><a href="careround/" class="btn btn-earth pd-toolbar-btn">Pending Samples</a></div>`
+     - Soil screen title changed to "Soil Sample". css ?v=0.9.12.
+   - **webapp/css/style.css**
+     - `.btn-earth{background:#b99474;border-color:#b99474;color:#3b2a1e}` with hover #a8835f/#2a1d14.
+     - `.pd-toolbar-row{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:8px}`
+
+   **teleonomewebapp** (/home/ari/Data/Teleonome/teleonomewebapp/src/main/webapp; uncommitted). index.html was already modified from older work.
+   - **RenderingEngine.js** (renderPageByPointer): `if(locationId === "EntryPoint"){ window.dsPageJustOpened = window.dsShownPagePointer !== pagePointer; window.dsShownPagePointer = pagePointer; }`
+   - **templates/DiagnosticsBar.js** (process()): `if (window.dsPageJustOpened && dsDiagCurrent !== "Fertilizer") dsDiagCurrent = "Asynchronous"; window.dsPageJustOpened = false;`
+   - **HomePagePillsTeleonomeHost.js**: NOT yet modified for the AI banner.
+     - Relevant existing code: dsFieldRecordsPills() builds `var analysis = dsFieldRecordsPill("fr-analysis", "Analysis settings", "analysis"); analysis.settings = true;`
+     - homePagePillsReady() creates dsPillsNode with `<ul id="dsPills"></ul>` then dsMapBox, dsFieldRecordsBox, etc.
+     - dsFieldRecordsUrl(path) builds the URL.
+     - The DeviceViewsTabs API has no select(). The cog button is `#dsPills .dvt-cog`; clicking it activates the pill.
+
+   **Memory**: plant-care-inputs-design.md has notes appended about the Care Round, fileArrivals and the queue.
+
+4. Errors and fixes:
+   - **pkill killed my own shell (exit 144)**: the memory append was lost and re-run; I later used the pattern `'mock/serve[r].py'` / `'fieldpacketreceiver.Liv[e]'`.
+   - **Care Round page 404 on Paula3**: `src/main/webapp/careround/` was untracked, so Ari's git-based build missed it. Told Ari to git add it and rebuild; also restart Tomcat (Ari had forgotten).
+   - **Servlet response Latin-1 encoding**: "²" garbles on the phone. Mentioned as a cosmetic issue only.
+   - **Harness classpath problems**:
+     - FieldRecordsSync was missing from target/classes; compiled it with paho 1.2.5, a newer commons-io and postgres without sources jars.
+     - Utils was missing, so I used ~/.m2/.../framework-1.jar.
+     - FieldPacketReceiverWriter then needed target/classes before the jar (Hypothalamus.getMotherMicroController).
+   - **Ari's first fileArrivals attempt was refused**: the log showed `VerifyUserCode#982167 resultr=Failure-Invalid Code` and "Code Refused=2". Cause: the old prefilled code from sessionStorage. Fixed per Ari's request: the box is always empty, plus the 12-minute check. Warned that one wrong code was counted (2 per hour, until about 11:57).
+   - **Last compile printed "rc=1"**: that was the grep exit status, not javac's. AiActivity.class exists, so it compiled, but this should be re-checked.
+
+5. Problem Solving:
+   - Verified Annabelle is running the new framework: subjects.json has Inputs; the Arrivals page has frTick, File several as new and frQDraw; a headless check found no JS errors.
+   - The local Live harness proved the queue flow: "+ Area Hops", then hops into "Hops (being made)", kiwis into a new area Kiwis (with the name fixed), pears into a new area Pears. All were applied in order and Arrivals ended empty.
+   - On Annabelle: areas are Orangerie and Orchard (Ari created Orchard); the 10 arrivals are still waiting (kiwis, pears, hops). Ari plans kiwis and pears in Orchard, hops in a new "Hop Yard".
+
+6. All user messages:
+   - The pasted resume prompt. It contains the rules:
+     - "Never build, commit, push or deploy any Teleonome or DigitalStables repo. Ari does all of that. Read-only checks and standalone javac into the scratchpad are fine."
+     - "Ari prefers design talked through in plain text, not question dialogs."
+     - "No sudo on Annabelle."
+     - "devices.digitalstables.com is only a replica of Annabelle. Everything is made on Annabelle and synced to devices."
+     - "Anthropic API key: lives on Annabelle (path in FieldPackets/analysis.properties). Never print it."
+     - "devices.digitalstables.com: SSH is refused. Check it with curl on its public URLs."
+     - Main task: batch care entry; talk the design through first.
+   - "when i am in the orchard i have paula with its own ssid and the phone is connectedto it, so yes phone, one round per area, build it and we can revew te work"
+   - "wait i just deeployed and restarted the hypothalamus and also rebuilt the paula deployer,. what do i do next"
+   - "forgot to restart tomca just did"
+   - "ok, i just saw the page and there is one thing, all the current ones in the orangerie were watered and fertilized yesterday except for the big meyer lemon and buddhas hand next to big meyer . so it would be good to be able to say for all trees, but then have a button that would remove a tree from the batch that way i could just do the for all trees and then click on "Not this one" button to quickjly remove the two that are not"
+   - "ok done that, however yesterday i also did 3 kiwis, 2 pear trees and 5 hops , they are in a different area that is not created so when i added them left them without an area, i cant find them anyqwere"
+   - "yes build the file all as new button, and one more thing, i just created an area, again i have to wait for the async cycle completes before ui can create another area, we should make it so that executing an action that requires async cycle processing is not blocking just get queued so that i can make many action witout having to wait"
+   - "i created an area called an orchard, i will add the kiwis and the pears, i need to createa another area called a Hop Yard then add the hops to them"
+   - "wait i am deploying annabelle"
+   - "i like how you made the care round button green , i think we need to rename the Test Soil Sensor to "Soil Sample" and make it the same color as the Care Round, i dont lke that green since we are talking about Soil why dont you choose a more eartly color but soft and meka the sol sample and care round that one, also Care Round is fussy, this is about Areas lets call it "Pending Samples (5)" where 5 is the number of pendinf samples"
+   - "the Care Round button should be renamed to "Pending Samples""
+   - "make the clay a bit lighter, and move the Soil Sample and Pending Samples to be on a line by themselves belowe the blue buttons and above the yellow"
+   - "annabelle is back up, check it"
+   - "i did it once just now and they are back as if i did not"
+   - "yes i forgot to put the code, here is a mistake, the code field always has value, so its easy to miss, we should make it that the code field is always empty and when you click and action that uses the code, check to see if its emtpy"
+   - "also make it so that when you click on the Diagnostics, the Asynchronous button is clicked by default"
+   - "you know what, we should have an AI banner bellow the main pills and above the content, it should only be there when there is ai activity, then wen clicking on the settingsd you go to analysis, make that into Pills, the first one is the Request Log and the content of twaht today is Ana,ysis put it in a pill called "Configuration""
+
+7. Pending Tasks:
+   - Finish the AI banner and Analysis pills:
+     - HomePagePillsTeleonomeHost.js: a banner div between `#dsPills` and the content boxes, polling dsFieldRecordsUrl("ai.json"), shown only when Active. Clicking it opens Analysis → Request Log.
+     - Change the cog's path to "analysis/log" so it opens Request Log first; maybe rename the tooltip to "Analysis".
+     - Verify the compile and test.
+   - Hand off to Ari:
+     - Build: framework (uncommitted FieldPacketListener, FieldRecordActions, FieldRecordPages, FieldSubjects, AiActivity, FieldRecordAnalyzer, InputIdentifier) → Hypothalamus → restart Annabelle.
+     - teleonomewebapp (RenderingEngine.js, DiagnosticsBar.js, HomePagePillsTeleonomeHost.js; index.html was already modified).
+     - PaulaDeployer (index.html, css/style.css, careround/index.html with "Not this one").
+   - Re-arm the FactoryChat Monitor on each expiry. Command: `tail -F -n0 "/tmp/factorychat-daemon-7ae5b633-dc25-402d-a87e-982645f350df.log" | grep --line-buffered -E "^\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] \((Everyone|direct)\)"`, description "FactoryChat messages for paula-7ae5", timeout 1800000. The current one is task birt498hq.
+   - Ari still has to file the kiwis and pears into Orchard and the hops into a new "Hop Yard" with a fresh code, then enter care rounds for those areas.
+
+8. Current Work:
+   Implementing Ari's latest request (the AI banner plus Analysis pills).
+   - Done in the framework, compiled into the scratchpad:
+     - AiActivity.java
+     - hooks in FieldRecordAnalyzer and InputIdentifier
+     - the /fieldrecords/ai.json route
+     - analysisPills(boolean) on the Request Log and Configuration pages
+   - The last command compiled the package with `CP="$SC/fw:target/classes:$(cut -d: -f3- $SC/live/cp.txt)"`. AiActivity.class was produced; "rc=1" was grep's exit code.
+   - Not yet done: HomePagePillsTeleonomeHost.js.
+     - Add `<div id="dsAiBanner" hidden></div>` right after `<ul id="dsPills"></ul>` in dsPillsNode.
+     - A poller (e.g. every 10 s) fetching dsFieldRecordsUrl("ai.json") that shows text like "Claude is analysing <What> (n min)" or "reading the label of …".
+     - A click handler: click `#dsPills .dvt-cog`, then set #dsFieldRecordsFrame src to dsFieldRecordsUrl("analysis/log").
+     - Change `dsFieldRecordsPill("fr-analysis", "Analysis settings", "analysis")` to the path "analysis/log".
+     - Soft styling, e.g. a light purple background with a pulsing dot.
+
+9. Optional Next Step:
+   Continue the AI banner request: "we should have an AI banner bellow the main pills and above the content, it should only be there when there is ai activity, then wen clicking on the settingsd you go to analysis, make that into Pills, the first one is the Request Log and the content of twaht today is Ana,ysis put it in a pill called "Configuration"".
+   - Next: edit HomePagePillsTeleonomeHost.js (banner div plus poller of ai.json, cog path "analysis/log", banner click opens the cog and the Request Log).
+   - Run `node --check` on it.
+   - Re-verify the framework javac result.
+   - Optionally test with the Live harness: hit ai.json, and look at the Analysis pills in headless Chrome.
+   - Then report to Ari which files to build and deploy (no build, commit or push by me).
+
+If you need specific details from before compaction (like exact code snippets, error messages, or content you generated), read the full transcript at: /home/ari/.claude-profiles/digitalstables/projects/-home-ari-Data-DigitalStables-Projects-Paula/7ae5b633-dc25-402d-a87e-982645f350df.jsonl
+Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap what was happening, do not preface with "I'll continue" or similar. Pick up the last task as if the break never happened.
+
+The messages after this summary are the most recent messages from before compaction, kept verbatim. The summary was written without seeing them, so something it says has not happened yet may already have happened in them.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+I've changed the plant page to work the way you asked. You couldn't see Rename because it was in a card at the very bottom, below the long analysis. It's tested on my local copy of Annabelle's receiver, but not on Annabelle yet.
+
+**How the page works now:**
+- There's a **✎ pencil** beside the plant's name. Tapping it opens one **Edit** card at the top of the page, and tapping it again closes it.
+- The card has the code box, then:
+  - **Name** with Rename
+  - **Size** with Save
+  - **Area** with Move
+  - **Delete**, which still asks you to confirm
+- The Size, Move and Delete cards at the bottom are gone, so the page goes straight from the header to the soil readings, visits and care.
+- If you press an action with the code box empty and the card closed, the card opens and puts you in the code box.
+
+**Tested locally:**
+- The Edit card is closed when the page opens.
+- The pencil opens it.
+- Saving a size of "2 m vine on trellis" was queued and applied at the next Async Cycle.
+- The rename to "Male Kiwi" was also applied.
+
+The screenshot is at `/tmp/claude-1000/s/423870049388/scratchpad/edit.png`.
+
+**To deploy:** only `FieldRecordPages.java` changed since your last build. Build the framework, then Hypothalamus, and restart Annabelle. Then open Make Kiwi, tap ✎, change the name and press **Rename**.
+
+--- USER ---
+<task-notification>
+<task-id>b83y2fgxv</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The ✎ pencil and its Edit card are ready but not on Annabelle yet. Build the framework, then Hypothalamus, and restart Annabelle. Tell me when that's done and I'll check it's live.
+
+--- USER ---
+ok deployed, check it but i can see it working,.
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The new version is live on Annabelle:
+- Make Kiwi's page has the ✎ pencil.
+- The Edit card is closed when the page opens.
+- The old Name, Size and Move cards at the bottom are gone.
+- The Hypothalamus is running Async Cycles again; the last one, at 13:34, had no errors.
+
+Make Kiwi still has its old name, so the rename hasn't gone through yet. If you've just sent it, it's done at the next Async Cycle.
+
+--- USER ---
+<task-notification>
+<task-id>bbq0l8s4d</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Nothing new on my side. The ✎ pencil and its Edit card are live on Annabelle, and Make Kiwi will show its new name after the next Async Cycle once you've sent the rename.
+
+--- USER ---
+<task-notification>
+<task-id>b6wyih5y2</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Nothing new since my last message: everything is live on Annabelle, and I'm ready for your next request.
+
+--- USER ---
+you know what would be nice  for each plant to have a label at the top that would read "Last Irrigation 5 Days ago" i dont need hours and minutes just days
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The section comment wasn't right before `lastCare`; anchoring on the method itself instead:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Testing it on the local receiver: a Care Round with a watering dated 5 days ago, then one plant page and the area page:
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+I've added the label, and it's tested on my local copy of Annabelle's receiver. It isn't on Annabelle yet.
+
+**What you'll see:**
+- **On each plant's page:** a light-blue label just under the name, for example **"Last irrigation 5 days ago"**.
+- **On the area pages:** each plant card shows the same label, so you can see at a glance which trees haven't been watered for a while.
+
+**How it counts:**
+- It counts whole days on Annabelle's calendar, with no hours or minutes. It reads "today" or "yesterday" for the last two days, and "N days ago" after that.
+- It uses the most recent watering date, even if that watering was entered later than another one. A care round you enter a day late still counts on the day you did it.
+- A plant with no watering recorded says "No irrigation recorded".
+- Holding your mouse over the label shows the exact date and time.
+
+**Tested locally:** I gave a test plant waterings dated 9 and 5 days ago and a feed 2 days ago. Both its own page and its area card read "Last irrigation 5 days ago". The plants with no watering read "No irrigation recorded". The screenshot is at `/tmp/claude-1000/s/423870049388/scratchpad/lirr.png`.
+
+**To deploy:** only `FieldRecordPages.java` changed. Build the framework, then Hypothalamus, and restart Annabelle.
+
+Would you like a matching **"Last fed N days ago"** label next to it?
+
+--- USER ---
+<task-notification>
+<task-id>b0m919qb0</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+The "Last irrigation N days ago" label is still waiting for you to build and deploy. Would you also like a matching "Last fed N days ago" label beside it?
+
+--- USER ---
+yes add last fed too
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+I've added "Last fed" next to "Last irrigation", and tested it on my local copy of Annabelle's receiver.
+
+- **Where it shows:** on each plant's page and on each plant's card in the area pages. On a phone the two labels sit one above the other; on a wider screen they're side by side.
+- **Colours:** irrigation is light blue, and "Last fed" is light clay so it matches the soil buttons.
+- **Counting:** "Last fed" counts days the same way as irrigation: "today", "yesterday", then "N days ago". A plant that has never been fed says "Never fed".
+- **Tested:** a test plant with a watering 5 days ago and a feed 2 days ago showed "Last irrigation 5 days ago" and "Last fed 2 days ago". The plants with nothing recorded showed "No irrigation recorded" and "Never fed". The screenshot is at `/tmp/claude-1000/s/423870049388/scratchpad/lfed.png`.
+
+To deploy, only `FieldRecordPages.java` has changed: build the framework, then Hypothalamus, and restart Annabelle.
+
+--- USER ---
+<task-notification>
+<task-id>b4la19tqq</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Nothing new on my side. The "Last irrigation" and "Last fed" labels still need your build and deploy before they show on Annabelle.
+
+--- USER ---
+<task-notification>
+<task-id>bezbiqeyz</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Nothing has changed: the irrigation and feeding labels still need your build and deploy.
+
+--- USER ---
+<task-notification>
+<task-id>b2fbbc47j</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Still waiting: once the framework is built and Annabelle restarted, I can check the irrigation and feeding labels on her pages.
+
+--- USER ---
+<task-notification>
+<task-id>bta4r31gy</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Still waiting on your framework build and Annabelle restart.
+
+--- USER ---
+<task-notification>
+<task-id>bcsv088v4</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Still waiting on your build and restart. After that I can check the irrigation and feeding labels on Annabelle.
+
+--- USER ---
+<task-notification>
+<task-id>b34he66j0</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Still waiting on your build and restart.
+
+--- USER ---
+<task-notification>
+<task-id>b95fm275r</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Still waiting on your build and restart.
+
+--- USER ---
+<task-notification>
+<task-id>beavi5nvr</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Still waiting on your build and restart.
+
+--- USER ---
+<task-notification>
+<task-id>biz340gfd</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Still waiting on your build and restart.
+
+--- USER ---
+<task-notification>
+<task-id>btb7v72jh</task-id>
+<summary>Monitor event: "FactoryChat messages for paula-7ae5"</summary>
+<event>[Monitor expired after 30m with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]</event>
+</task-notification>
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+Still waiting on your build and restart.
+
+--- USER ---
+send asummaryto continuity
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+
+
+--- CLAUDE ---
+I've sent the summary to Continuity as item 465 on today's date. It's written as a prompt you can paste to start a new chat on this work.
+
+It covers:
+- **Context:** the projects, folders, hosts and logs involved.
+- **Rules:** no builds, commits or pushes by me; no sudo on Annabelle; devices is only a copy of Annabelle.
+- **Done today:**
+  - care rounds with "Not this one"
+  - "File several as new" on Arrivals
+  - the action queue and the empty code box
+  - the clay button row on Paula3
+  - Diagnostics opening on Asynchronous
+  - the AI banner and the Analysis pills
+  - the ✎ Edit card
+  - the kiwis, pears and hops filed into their areas
+- **Next steps:**
+  1. Build and deploy the framework for the "Last irrigation" and "Last fed" labels, then check them on Annabelle.
+  2. Rename Make Kiwi to Male Kiwi.
+  3. Enter yesterday's care rounds for Orangerie, Orchard and Hop Yard.
+  4. Keep an eye on the serial read timeouts on Annabelle's ESP32.
+  5. Fix the "²" that shows garbled on the phone.
+
+The item has no web resume link, because this session doesn't have one. "Resume in terminal" in Continuity still works.
